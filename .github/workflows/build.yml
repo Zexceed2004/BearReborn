@@ -17,8 +17,15 @@ jobs:
         uses: Randomblock1/theos-action@v1
         with:
           theos-dir: 'theos'
-          theos-sdks: 'https://github.com/theos/sdks'
-          theos-sdks-branch: 'master'
+          theos-sdks: 'none'
+
+      - name: Download iOS 15.6 SDK
+        run: |
+          mkdir -p $GITHUB_WORKSPACE/theos/sdks
+          curl -L https://github.com/theos/sdks/archive/refs/heads/master.tar.gz -o sdks.tar.gz
+          tar -xzf sdks.tar.gz
+          mv sdks-master/iPhoneOS15.6.sdk $GITHUB_WORKSPACE/theos/sdks/
+          rm -rf sdks.tar.gz sdks-master
 
       - name: Build rootless .deb
         run: |
