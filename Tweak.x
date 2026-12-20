@@ -1,21 +1,55 @@
+// BearReborn - Tumblr 34.4 (iOS 15+)
+// Hook points below were verified against the decrypted Tumblr 34.4 binary
+// (ObjC runtime metadata + Core Data model), not guessed.
+
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
+#import <CoreMedia/CoreMedia.h>
 #import <Photos/Photos.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 
-static void *kHasDownloadGestureKey = &kHasDownloadGestureKey;
-static void *kLastScrollOffsetKey = &kLastScrollOffsetKey;
+// ---------------------------------------------------------------------------
+// Forward declarations (Swift classes exposed to ObjC via @objc, found in the
+// binary's ObjC metadata). Needed so `self` can be messaged inside hooks.
+// ---------------------------------------------------------------------------
+@interface TMTimelineObjectFeedVisibilityDeterminer : NSObject
++ (NSArray *)visibleTimelineObjectsWithTimelineObjects:(NSArray *)objects context:(id)context;
++ (BOOL)isVisibleForTimelineObject:(id)object context:(id)context;
+@end
+
+@interface _TtC6Tumblr17PostCellResponder : NSObject
+- (void)likePost:(id)post carouselIndex:(id)index;
+@end
+
+@interface _TtC6Tumblr20PostControlResponder : NSObject
+- (void)likeWithPost:(id)post postControl:(id)control;
+@end
+
+@interface _TtC13TMVideoPlayer17VideoPlaybackView : UIView
+- (void)longPressedWithGesture:(UILongPressGestureRecognizer *)gesture;
+@end
+
+@interface _TtC13TMVideoPlayer11VideoPlayer : NSObject
+- (void)playerDidPlayToEnd:(NSNotification *)note;
+@end
+
+static char kLastScrollOffsetKey;
+
+#pragma mark - Helpers
 
 static UIViewController *TopViewController(void) {
     UIWindow *keyWindow = nil;
-    for (UIWindowScene *scene in [UIApplication sharedApplication].connectedScenes) {
-        if (scene.activationState == UISceneActivationStateForegroundActive) {
-            for (UIWindow *w in scene.windows) {
-                if (w.isKeyWindow) { keyWindow = w; break; }
-            }
+    UIWindow *fallback = nil;
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+            if (!fallback) fallback = w;
+            if (w.isKeyWindow) { keyWindow = w; break; }
         }
+        if (keyWindow) break;
     }
-    UIViewController *vc = keyWindow.rootViewController;
+    UIViewController *vc = (keyWindow ?: fallback).rootViewController;
     while (vc.presentedViewController) {
         vc = vc.presentedViewController;
     }
@@ -32,9 +66,123 @@ static void ShowBannerAlert(NSString *title, NSString *message) {
     });
 }
 
+#pragma mark - Hide ads / sponsored posts
+//
+// Tumblr's dashboard is a UITableView driven by Swift segments, but the model
+// objects pass through TMTimelineObjectFeedVisibilityDeterminer, which decides
+// what is shown. Filtering there removes the row entirely (no blank gaps).
+
+static NSArray<Class> *AdObjectClasses(void) {
+    static NSArray<Class> *classes;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSArray<NSString *> *names = @[
+            @"TMNimbusAd", @"TMBackfillAd", @"ClientSideAd", @"ClientSideAdWaterfall",
+            @"BiddableSDKAd", @"_TtC10CoreTumblr14DisplayIOS2SAd"
+        ];
+        NSMutableArray *found = [NSMutableArray array];
+        for (NSString *n in names) {
+            Class c = NSClassFromString(n);
+            if (c) [found addObject:c];
+        }
+        classes = found;
+    });
+    return classes;
+}
+
+static BOOL IsAdOrSponsored(id obj) {
+    if (!obj) return NO;
+    for (Class c in AdObjectClasses()) {
+        if ([obj isKindOfClass:c]) return YES;
+    }
+    // Promoted (Blaze) posts are normal posts flagged on the TMPost.
+    static Class postObjClass;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ postObjClass = NSClassFromString(@"TMPostTimelineObject"); });
+    if (postObjClass && [obj isKindOfClass:postObjClass]) {
+        @try {
+            id post = [obj valueForKey:@"post"];
+            if (post && [post respondsToSelector:@selector(isSponsored)]) {
+                return ((BOOL (*)(id, SEL))objc_msgSend)(post, @selector(isSponsored));
+            }
+        } @catch (__unused NSException *e) {}
+    }
+    return NO;
+}
+
+%hook TMTimelineObjectFeedVisibilityDeterminer
++ (BOOL)isVisibleForTimelineObject:(id)object context:(id)context {
+    if (IsAdOrSponsored(object)) return NO;
+    return %orig;
+}
+
++ (NSArray *)visibleTimelineObjectsWithTimelineObjects:(NSArray *)objects context:(id)context {
+    NSArray *result = %orig;
+    if (![result isKindOfClass:[NSArray class]]) return result;
+    NSMutableArray *filtered = [NSMutableArray arrayWithCapacity:result.count];
+    for (id obj in result) {
+        if (!IsAdOrSponsored(obj)) [filtered addObject:obj];
+    }
+    return filtered.count == result.count ? result : filtered;
+}
+%end
+
+#pragma mark - Confirm likes
+//
+// Both like entry points in 34.4: the post-control heart button and the
+// cell-level responder (double-tap etc.). Only *liking* is confirmed; unliking
+// goes straight through. A short bypass window stops the confirmed action from
+// re-prompting if one responder calls the other.
+
+static CFTimeInterval gLikeBypassUntil = 0;
+
+static BOOL PostIsAlreadyLiked(id post) {
+    @try {
+        return [[post valueForKey:@"liked"] boolValue];
+    } @catch (__unused NSException *e) {
+        return NO;
+    }
+}
+
+static BOOL ShouldPromptForLike(id post) {
+    if (CACurrentMediaTime() < gLikeBypassUntil) return NO;
+    if (PostIsAlreadyLiked(post)) return NO;
+    return YES;
+}
+
+static void PromptLike(void (^proceed)(void)) {
+    UIAlertController *confirm = [UIAlertController alertControllerWithTitle:@"Confirm Like"
+                                                                     message:@"Do you want to like this post?"
+                                                              preferredStyle:UIAlertControllerStyleAlert];
+    [confirm addAction:[UIAlertAction actionWithTitle:@"Like" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        gLikeBypassUntil = CACurrentMediaTime() + 1.5;
+        proceed();
+    }]];
+    [confirm addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [TopViewController() presentViewController:confirm animated:YES completion:nil];
+}
+
+%hook _TtC6Tumblr17PostCellResponder
+- (void)likePost:(id)post carouselIndex:(id)index {
+    if (!ShouldPromptForLike(post)) { %orig; return; }
+    _TtC6Tumblr17PostCellResponder *responder = self;
+    PromptLike(^{ [responder likePost:post carouselIndex:index]; });
+}
+%end
+
+%hook _TtC6Tumblr20PostControlResponder
+- (void)likeWithPost:(id)post postControl:(id)control {
+    if (!ShouldPromptForLike(post)) { %orig; return; }
+    _TtC6Tumblr20PostControlResponder *responder = self;
+    PromptLike(^{ [responder likeWithPost:post postControl:control]; });
+}
+%end
+
+#pragma mark - Save video to Photos
+
 @interface VideoDownloadHandler : NSObject
 + (instancetype)shared;
-- (void)handleLongPress:(UILongPressGestureRecognizer *)gesture;
+- (void)presentSaveSheetFromView:(UIView *)view;
 @end
 
 @implementation VideoDownloadHandler
@@ -46,6 +194,13 @@ static void ShowBannerAlert(NSString *title, NSString *message) {
 }
 
 - (AVPlayer *)findPlayerInView:(UIView *)view {
+    // DashboardVideoPlaybackView exposes its AVPlayerLayer as `playerLayer`.
+    if ([view respondsToSelector:NSSelectorFromString(@"playerLayer")]) {
+        id layer = [view valueForKey:@"playerLayer"];
+        if ([layer isKindOfClass:[AVPlayerLayer class]] && ((AVPlayerLayer *)layer).player) {
+            return ((AVPlayerLayer *)layer).player;
+        }
+    }
     if ([view.layer isKindOfClass:[AVPlayerLayer class]]) {
         AVPlayer *p = ((AVPlayerLayer *)view.layer).player;
         if (p) return p;
@@ -63,10 +218,8 @@ static void ShowBannerAlert(NSString *title, NSString *message) {
     return nil;
 }
 
-- (void)handleLongPress:(UILongPressGestureRecognizer *)gesture {
-    if (gesture.state != UIGestureRecognizerStateBegan) return;
-
-    AVPlayer *player = [self findPlayerInView:gesture.view];
+- (void)presentSaveSheetFromView:(UIView *)view {
+    AVPlayer *player = [self findPlayerInView:view];
     AVAsset *asset = player.currentItem.asset;
 
     if (![asset isKindOfClass:[AVURLAsset class]]) {
@@ -75,7 +228,12 @@ static void ShowBannerAlert(NSString *title, NSString *message) {
     }
 
     NSURL *videoURL = ((AVURLAsset *)asset).URL;
-    if (!videoURL) return;
+    if (!videoURL || videoURL.isFileURL) return;
+
+    if ([videoURL.pathExtension.lowercaseString isEqualToString:@"m3u8"]) {
+        ShowBannerAlert(@"Not Supported", @"This video is an HLS stream (.m3u8) and can't be saved directly.");
+        return;
+    }
 
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"BearReborn"
                                                                    message:@"Save this video to Photos?"
@@ -85,24 +243,30 @@ static void ShowBannerAlert(NSString *title, NSString *message) {
     }]];
     [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
 
-    UIViewController *topVC = TopViewController();
-    sheet.popoverPresentationController.sourceView = gesture.view;
-    sheet.popoverPresentationController.sourceRect = gesture.view.bounds;
-    [topVC presentViewController:sheet animated:YES completion:nil];
+    sheet.popoverPresentationController.sourceView = view;
+    sheet.popoverPresentationController.sourceRect = view.bounds;
+    [TopViewController() presentViewController:sheet animated:YES completion:nil];
 }
 
 - (void)downloadAndSaveVideo:(NSURL *)url {
     NSURLSessionDownloadTask *task = [[NSURLSession sharedSession] downloadTaskWithURL:url completionHandler:^(NSURL *location, NSURLResponse *response, NSError *error) {
-        if (error || !location) {
-            ShowBannerAlert(@"Download Error", error.localizedDescription ?: @"Failed to download video.");
+        NSInteger code = [response isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)response).statusCode : 200;
+        if (error || !location || code >= 400) {
+            ShowBannerAlert(@"Download Error", error.localizedDescription ?: [NSString stringWithFormat:@"Failed to download video (HTTP %ld).", (long)code]);
             return;
         }
 
-        NSString *tempPath = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.mp4", [NSUUID UUID].UUIDString]];
+        NSString *ext = url.pathExtension.lowercaseString;
+        if (![ext isEqualToString:@"mov"]) ext = @"mp4";
+        NSString *tempPath = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.%@", [NSUUID UUID].UUIDString, ext]];
         NSURL *tempURL = [NSURL fileURLWithPath:tempPath];
-        [[NSFileManager defaultManager] moveItemAtURL:location toURL:tempURL error:nil];
+        NSError *moveError = nil;
+        if (![[NSFileManager defaultManager] moveItemAtURL:location toURL:tempURL error:&moveError]) {
+            ShowBannerAlert(@"Download Error", moveError.localizedDescription ?: @"Could not store the downloaded file.");
+            return;
+        }
 
-        [PHPhotoLibrary requestAuthorization:^(PHAuthorizationStatus status) {
+        void (^save)(PHAuthorizationStatus) = ^(PHAuthorizationStatus status) {
             if (status == PHAuthorizationStatusAuthorized || status == PHAuthorizationStatusLimited) {
                 [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
                     [PHAssetChangeRequest creationRequestForAssetFromVideoAtFileURL:tempURL];
@@ -115,125 +279,97 @@ static void ShowBannerAlert(NSString *title, NSString *message) {
                     }
                 }];
             } else {
+                [[NSFileManager defaultManager] removeItemAtURL:tempURL error:nil];
                 ShowBannerAlert(@"Permission Denied", @"Enable Photos access for Tumblr in Settings.");
             }
-        }];
+        };
+
+        if (@available(iOS 14, *)) {
+            [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelAddOnly handler:save];
+        } else {
+            [PHPhotoLibrary requestAuthorization:save];
+        }
     }];
     [task resume];
 }
 @end
 
-%hook UIView
-- (void)didMoveToWindow {
+// Tumblr's own video view (TMVideoPlayer.VideoPlaybackView) already owns a
+// long-press recognizer, so we take over its handler instead of stacking a
+// second recognizer on top. Only real videos use this view; GIFs use
+// GIFPlayerView and are unaffected.
+%hook _TtC13TMVideoPlayer17VideoPlaybackView
+- (void)longPressedWithGesture:(UILongPressGestureRecognizer *)gesture {
+    if (gesture.state == UIGestureRecognizerStateBegan) {
+        [[VideoDownloadHandler shared] presentSaveSheetFromView:(UIView *)self];
+    }
+    // Original long-press action intentionally replaced.
+}
+%end
+
+#pragma mark - Disable auto-replay
+//
+// TMVideoPlayer.VideoPlayer.playerDidPlayToEnd: is the end-of-video handler.
+// While it runs, block the rewind-to-start and the follow-up play() so the
+// video stays on its last frame. Scoped to this handler only, so GIF loops
+// and manual scrubbing are untouched.
+
+static int gInPlayToEnd = 0;
+
+%hook _TtC13TMVideoPlayer11VideoPlayer
+- (void)playerDidPlayToEnd:(NSNotification *)note {
+    gInPlayToEnd++;
     %orig;
-    if (!self.window) return;
-
-    BOOL hasAVLayer = [self.layer isKindOfClass:[AVPlayerLayer class]];
-    if (!hasAVLayer) {
-        for (CALayer *sub in self.layer.sublayers) {
-            if ([sub isKindOfClass:[AVPlayerLayer class]]) {
-                hasAVLayer = YES;
-                break;
-            }
-        }
-    }
-
-    if (hasAVLayer && !objc_getAssociatedObject(self, kHasDownloadGestureKey)) {
-        self.userInteractionEnabled = YES;
-        UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:[VideoDownloadHandler shared] action:@selector(handleLongPress:)];
-        lp.minimumPressDuration = 0.5;
-        [self addGestureRecognizer:lp];
-        objc_setAssociatedObject(self, kHasDownloadGestureKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-}
-%end
-
-%hook NSObject
-- (BOOL)isSponsored {
-    if ([NSStringFromClass([self class]) containsString:@"TM"] || [NSStringFromClass([self class]) containsString:@"Tumblr"]) {
-        return NO;
-    }
-    return %orig;
-}
-- (BOOL)isAdvertisement {
-    if ([NSStringFromClass([self class]) containsString:@"TM"] || [NSStringFromClass([self class]) containsString:@"Tumblr"]) {
-        return NO;
-    }
-    return %orig;
-}
-%end
-
-%hook UICollectionView
-- (id)_createPreparedCellForItemAtIndexPath:(NSIndexPath *)indexPath withLayoutAttributes:(UICollectionViewLayoutAttributes *)attributes applyAttributes:(BOOL)applyAttributes isFocused:(BOOL)isFocused notify:(BOOL)notify {
-    UICollectionViewCell *cell = %orig;
-    NSString *cls = NSStringFromClass([cell class]);
-    if ([cls containsString:@"Ad"] || [cls containsString:@"Sponsored"] || [cls containsString:@"Blaze"] || [cls containsString:@"Promoted"]) {
-        cell.hidden = YES;
-        CGRect frame = cell.frame;
-        frame.size.height = 0;
-        cell.frame = frame;
-    }
-    return cell;
+    gInPlayToEnd--;
 }
 %end
 
 %hook AVPlayer
+- (void)play {
+    if (gInPlayToEnd > 0) return;
+    %orig;
+}
+- (void)seekToTime:(CMTime)time {
+    if (gInPlayToEnd > 0 && CMTimeCompare(time, kCMTimeZero) == 0) return;
+    %orig;
+}
 - (void)seekToTime:(CMTime)time completionHandler:(void (^)(BOOL finished))completionHandler {
-    if (CMTimeCompare(time, kCMTimeZero) == 0 && self.currentItem) {
-        CMTime duration = self.currentItem.duration;
-        CMTime current = self.currentTime;
-        if (CMTIME_IS_VALID(duration) && CMTIME_IS_VALID(current)) {
-            Float64 durSec = CMTimeGetSeconds(duration);
-            Float64 curSec = CMTimeGetSeconds(current);
-            if (durSec > 0 && (durSec - curSec) < 0.5) {
-                [self pause];
-                if (completionHandler) completionHandler(NO);
-                return;
-            }
-        }
+    if (gInPlayToEnd > 0 && CMTimeCompare(time, kCMTimeZero) == 0) {
+        if (completionHandler) completionHandler(NO);
+        return;
     }
     %orig;
 }
-%end
-
-%hook UIControl
-- (void)sendAction:(SEL)action to:(id)target forEvent:(UIEvent *)event {
-    NSString *actionName = NSStringFromSelector(action);
-    NSString *accLabel = self.accessibilityLabel.lowercaseString;
-    NSString *accId = self.accessibilityIdentifier.lowercaseString;
-
-    BOOL isLikeButton = ([accLabel isEqualToString:@"like"] || [accId containsString:@"likebutton"] || [actionName containsString:@"didTapLike"]);
-
-    if (isLikeButton && ![objc_getAssociatedObject(self, "bear_confirmed") boolValue]) {
-        UIAlertController *confirm = [UIAlertController alertControllerWithTitle:@"Confirm Like"
-                                                                         message:@"Do you want to like this post?"
-                                                                  preferredStyle:UIAlertControllerStyleAlert];
-        [confirm addAction:[UIAlertAction actionWithTitle:@"Like" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            objc_setAssociatedObject(self, "bear_confirmed", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            [self sendAction:action to:target forEvent:event];
-            objc_setAssociatedObject(self, "bear_confirmed", @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }]];
-        [confirm addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-        [TopViewController() presentViewController:confirm animated:YES completion:nil];
+- (void)seekToTime:(CMTime)time toleranceBefore:(CMTime)before toleranceAfter:(CMTime)after {
+    if (gInPlayToEnd > 0 && CMTimeCompare(time, kCMTimeZero) == 0) return;
+    %orig;
+}
+- (void)seekToTime:(CMTime)time toleranceBefore:(CMTime)before toleranceAfter:(CMTime)after completionHandler:(void (^)(BOOL finished))completionHandler {
+    if (gInPlayToEnd > 0 && CMTimeCompare(time, kCMTimeZero) == 0) {
+        if (completionHandler) completionHandler(NO);
         return;
     }
     %orig;
 }
 %end
 
+#pragma mark - Undo scroll-to-top
+//
+// Status-bar tap scrolls to top and remembers where you were; tapping again
+// while still at the top jumps back. (UIKit-level, works for any scroll view.)
+
 %hook UIScrollView
 - (BOOL)_scrollToTopIfPossible:(BOOL)animated {
     CGFloat topInset = self.adjustedContentInset.top;
     if (self.contentOffset.y > -topInset + 50.0) {
-        objc_setAssociatedObject(self, kLastScrollOffsetKey, [NSValue valueWithCGPoint:self.contentOffset], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(self, &kLastScrollOffsetKey, [NSValue valueWithCGPoint:self.contentOffset], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         return %orig;
-    } else {
-        NSValue *saved = objc_getAssociatedObject(self, kLastScrollOffsetKey);
-        if (saved) {
-            [self setContentOffset:[saved CGPointValue] animated:animated];
-            objc_setAssociatedObject(self, kLastScrollOffsetKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            return YES;
-        }
+    }
+    NSValue *saved = objc_getAssociatedObject(self, &kLastScrollOffsetKey);
+    if (saved) {
+        [self setContentOffset:[saved CGPointValue] animated:animated];
+        objc_setAssociatedObject(self, &kLastScrollOffsetKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return YES;
     }
     return %orig;
 }
