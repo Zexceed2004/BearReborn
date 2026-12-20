@@ -13,19 +13,23 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # theos-sdks must be a *repository URL* (the action appends
+      # /archive/<branch>.tar.gz itself). Passing a .zip URL caused the 404.
       - name: Setup Theos
         uses: Randomblock1/theos-action@v1
         with:
           theos-dir: 'theos'
-          theos-sdks: 'https://github.com/theos/sdks/archive/refs/heads/master.zip'
+          theos-sdks: 'https://github.com/theos/sdks'
+          theos-sdks-branch: 'master'
 
       - name: Build rootless .deb
         run: |
           export THEOS=$GITHUB_WORKSPACE/theos
-          make package FINALPACKAGE=1
+          make clean package FINALPACKAGE=1
 
       - name: Upload .deb artifact
         uses: actions/upload-artifact@v4
         with:
           name: BearReborn-rootless-deb
           path: packages/*.deb
+          if-no-files-found: error
