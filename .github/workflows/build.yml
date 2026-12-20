@@ -18,13 +18,15 @@ jobs:
       - name: Setup Theos
         uses: Randomblock1/theos-action@v1
         with:
-          theos-dir: 'theos'
+          # Must be absolute: the action cd's into <dir>/sdks and then moves
+          # files to $THEOS/sdks, which breaks with a relative path.
+          theos-dir: ${{ github.workspace }}/theos
           theos-sdks: 'https://github.com/theos/sdks'
           theos-sdks-branch: 'master'
 
       - name: Build rootless .deb
         run: |
-          export THEOS=$GITHUB_WORKSPACE/theos
+          export THEOS=${{ github.workspace }}/theos
           make clean package FINALPACKAGE=1
 
       - name: Upload .deb artifact
